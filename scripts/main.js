@@ -1,11 +1,12 @@
 'use strict';
 (() => {
-  const { formatBytes, safeName, uniqueName, fitDimensions, fitToSize, buildPdf, buildZip } = window.Core;
+  const { formatBytes, safeName, uniqueName, fitDimensions, fitToSize, buildPdfParts, buildPdf, buildZip } = window.Core;
   const $ = (selector) => document.querySelector(selector);
   const $$ = (selector) => document.querySelectorAll(selector);
 
   const HISTORY_KEY = 'imageToolkitHistory';
   const HISTORY_LIMIT = 30;
+  const AUTO_PREVIEW_LIMIT = 10; // Skip background full-PDF pre-calculation for large batches
   const TABS = ['pdf', 'compress', 'history'];
   const THEMES = ['auto', 'light', 'dark', 'amoled'];
   const THEME_ICONS = { auto: '🌓', light: '☀️', dark: '🌙', amoled: '⚫' };
@@ -14,6 +15,8 @@
   let tab = 'pdf';
   let pages = []; // PDF tool
   let jobs = []; // compressor
+  let pdfBuilding = false;
+  let pdfExportRun = 0;
 
   // ---------- DOM and file helpers ----------
   function el(tag, props = {}, ...children) {
@@ -43,8 +46,18 @@
     document.body.append(link);
     link.click();
     link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
+
+  // Frees GPU/canvas backing memory immediately on iOS Safari.
+  function releaseCanvas(canvas) {
+    if (!canvas) return;
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+
+  // Yields control so Safari can paint progress updates and run garbage collection.
+  const yieldToUI = () => new Promise((resolve) => setTimeout(resolve, 0));
 
   // ---------- Image processing ----------
   async function decode(file) {
@@ -93,6 +106,65 @@
     canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('Could not process this image'))), type, quality);
   });
 
+  // ---------- Lazy lightweight thumbnails for PDF list ----------
+  const thumbQueue = [];
+  let thumbWorking = false;
+
+  async function makeThumbnail(file) {
+    let source = null;
+    let canvas = null;
+    try {
+      source = await decode(file);
+      canvas = draw(source, { maxSide: 128, background: '#fff' });
+      const blob = await toBlob(canvas, 'image/jpeg', 0.65);
+      return URL.createObjectURL(blob);
+    } catch {
+      return URL.createObjectURL(file);
+    } finally {
+      releaseCanvas(canvas);
+      source?.close?.();
+    }
+  }
+
+  async function drainThumbQueue() {
+    if (thumbWorking || pdfBuilding) return;
+    thumbWorking = true;
+    try {
+      while (thumbQueue.length && !pdfBuilding) {
+        const page = thumbQueue.shift();
+        if (!page || page.thumbUrl || !pages.includes(page)) continue;
+        const url = await makeThumbnail(page.file);
+        if (!pages.includes(page)) {
+          URL.revokeObjectURL(url);
+          continue;
+        }
+        page.thumbUrl = url;
+        if (page.thumbEl) page.thumbEl.src = url;
+        await yieldToUI();
+      }
+    } finally {
+      thumbWorking = false;
+    }
+  }
+
+  function enqueueThumb(page) {
+    if (page.thumbUrl || page.thumbQueued) return;
+    page.thumbQueued = true;
+    thumbQueue.push(page);
+    drainThumbQueue();
+  }
+
+  const thumbObserver = 'IntersectionObserver' in window
+    ? new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const img = entry.target;
+          thumbObserver.unobserve(img);
+          if (img._page) enqueueThumb(img._page);
+        }
+      }, { rootMargin: '250px' })
+    : null;
+
   function addFiles(list) {
     const files = [...list].filter((f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp|heic|avif)$/i.test(f.name));
     if (!files.length) return toast('Please choose image files', true);
@@ -102,7 +174,18 @@
       processJobs();
     } else {
       showTab('pdf');
-      pages.push(...files.map((file) => ({ file, url: URL.createObjectURL(file), rotation: 0, key: '', encoded: null })));
+      pages.push(...files.map((file) => ({
+        file,
+        thumbUrl: '',
+        thumbEl: null,
+        thumbQueued: false,
+        rotation: 0,
+        key: '',
+        encoded: null,
+      })));
+      if (pages.length > AUTO_PREVIEW_LIMIT) {
+        pages.forEach((p) => { p.key = ''; p.encoded = null; });
+      }
       renderPages();
     }
   }
@@ -116,46 +199,88 @@
     gray: $('#pdf-gray').checked,
   });
 
-  // Cached per page, so changing one setting or page does not redo unnecessary work.
-  function encodePage(page, { quality, gray }) {
-    const { rotation } = page;
-    const key = `${rotation}|${quality}|${gray}`;
+  // Keeps large batches crisp while staying comfortably inside mobile RAM limits.
+  function pdfMaxSide(count, size) {
+    if (count >= 60) return 1600;
+    if (count >= 20) return 2000;
+    return size === 'fit' ? 0 : 2400;
+  }
+
+  async function encodeSinglePage(page, { quality, gray, maxSide }) {
+    const source = await decode(page.file);
+    let canvas = null;
+    try {
+      canvas = draw(source, { rotation: page.rotation, maxSide, gray, background: '#fff' });
+      const width = canvas.width;
+      const height = canvas.height;
+      const blob = await toBlob(canvas, 'image/jpeg', quality);
+      return { jpeg: blob, width, height };
+    } finally {
+      releaseCanvas(canvas);
+      source.close?.();
+    }
+  }
+
+  // Uses per-page cache only for small PDFs; streams without caching for large batches.
+  function encodePage(page, options, useCache) {
+    if (!useCache) return encodeSinglePage(page, options);
+    const key = `${page.rotation}|${options.quality}|${options.gray}|${options.maxSide}`;
     if (page.key !== key) {
       page.key = key;
-      page.encoded = (async () => {
-        const source = await decode(page.file);
-        try {
-          const canvas = draw(source, { rotation, gray, background: '#fff' });
-          const blob = await toBlob(canvas, 'image/jpeg', quality);
-          return { jpeg: new Uint8Array(await blob.arrayBuffer()), width: canvas.width, height: canvas.height };
-        } finally {
-          source.close?.();
-        }
-      })();
-      page.encoded.catch(() => { page.key = ''; });
+      page.encoded = encodeSinglePage(page, options);
+      page.encoded.catch(() => { page.key = ''; page.encoded = null; });
     }
     return page.encoded;
   }
 
-  async function createPdf() {
-    const options = pdfOptions();
+  async function createPdfBlob(snapshot, options, onProgress, runId) {
+    const count = snapshot.length;
+    const maxSide = pdfMaxSide(count, options.size);
+    const encodeOpts = { quality: options.quality, gray: options.gray, maxSide };
+    const useCache = count <= AUTO_PREVIEW_LIMIT;
     const images = [];
-    for (const page of [...pages]) images.push(await encodePage(page, options));
-    return buildPdf(images, options);
+
+    for (let i = 0; i < count; i++) {
+      if (runId !== undefined && runId !== pdfExportRun) {
+        throw new DOMException('Cancelled', 'AbortError');
+      }
+      if (onProgress) onProgress(i + 1, count);
+      const encoded = await encodePage(snapshot[i], encodeOpts, useCache);
+      images.push(encoded);
+      await yieldToUI();
+    }
+
+    if (buildPdfParts) {
+      return new Blob(buildPdfParts(images, options), { type: 'application/pdf' });
+    }
+    // Fallback if an older core.js is loaded
+    const rawImages = [];
+    for (const img of images) {
+      rawImages.push({ jpeg: new Uint8Array(await img.jpeg.arrayBuffer()), width: img.width, height: img.height });
+    }
+    return new Blob([buildPdf(rawImages, options)], { type: 'application/pdf' });
   }
 
   let sizeRun = 0;
   async function updatePdfSize() {
     const run = ++sizeRun;
-    if (!pages.length) return;
+    if (!pages.length || pdfBuilding) return;
+
+    if (pages.length > AUTO_PREVIEW_LIMIT) {
+      const rawTotal = pages.reduce((sum, p) => sum + p.file.size, 0);
+      $('#pdf-size').textContent = `${pages.length} pages ready (${formatBytes(rawTotal)} photos) · Tap Download PDF to build`;
+      return;
+    }
+
     $('#pdf-size').textContent = 'Calculating size…';
     let text;
     try {
-      text = `PDF size: ${formatBytes((await createPdf()).length)} · ${pages.length} page${pages.length > 1 ? 's' : ''}`;
+      const blob = await createPdfBlob([...pages], pdfOptions());
+      text = `PDF size: ${formatBytes(blob.size)} · ${pages.length} page${pages.length > 1 ? 's' : ''}`;
     } catch (error) {
       text = error.message;
     }
-    if (run === sizeRun) $('#pdf-size').textContent = text;
+    if (run === sizeRun && !pdfBuilding) $('#pdf-size').textContent = text;
   }
 
   function movePage(index, step) {
@@ -164,10 +289,20 @@
   }
 
   function renderPages() {
+    thumbObserver?.disconnect();
     $('#pdf-editor').hidden = !pages.length;
     $('#pdf-list').replaceChildren(...pages.map((page, i) => {
-      const thumb = el('img', { src: page.url, alt: '' });
+      const thumb = el('img', { alt: '', loading: 'lazy', decoding: 'async' });
       thumb.style.transform = `rotate(${page.rotation}deg)`;
+      thumb._page = page;
+      page.thumbEl = thumb;
+      if (page.thumbUrl) {
+        thumb.src = page.thumbUrl;
+      } else if (thumbObserver) {
+        thumbObserver.observe(thumb);
+      } else {
+        enqueueThumb(page);
+      }
       return el('li', { className: 'item' },
         thumb,
         el('div', { className: 'info' },
@@ -176,28 +311,74 @@
         el('div', { className: 'tools' },
           iconButton('↑', 'Move up', () => movePage(i, -1), i === 0),
           iconButton('↓', 'Move down', () => movePage(i, 1), i === pages.length - 1),
-          iconButton('↻', 'Rotate', () => { page.rotation = (page.rotation + 90) % 360; renderPages(); }),
-          iconButton('✕', 'Remove', () => { URL.revokeObjectURL(page.url); pages.splice(i, 1); renderPages(); })));
+          iconButton('↻', 'Rotate', () => {
+            page.rotation = (page.rotation + 90) % 360;
+            page.key = '';
+            page.encoded = null;
+            renderPages();
+          }),
+          iconButton('✕', 'Remove', () => {
+            if (page.thumbUrl) URL.revokeObjectURL(page.thumbUrl);
+            pages.splice(i, 1);
+            renderPages();
+          })));
     }));
     updatePdfSize();
   }
 
   async function exportPdf(share) {
-    const buttons = [$('#pdf-download'), $('#pdf-share')];
-    buttons.forEach((b) => { b.disabled = true; });
+    if (!pages.length || pdfBuilding) return;
+    const run = ++pdfExportRun;
+    pdfBuilding = true;
+    const downloadBtn = $('#pdf-download');
+    const shareBtn = $('#pdf-share');
+    const origDownload = downloadBtn.textContent;
+    const origShare = shareBtn.textContent;
+    downloadBtn.disabled = true;
+    shareBtn.disabled = true;
+
     try {
-      const count = pages.length;
-      const { gray, quality } = pdfOptions();
+      const snapshot = [...pages];
+      const count = snapshot.length;
+      const options = pdfOptions();
       const name = `${safeName($('#pdf-name').value, 'ImageToolkit_PDF')}.pdf`;
-      const blob = new Blob([await createPdf()], { type: 'application/pdf' });
-      if (share) await navigator.share({ files: [new File([blob], name, { type: blob.type })], title: name });
-      else save(blob, name);
-      addHistory('PDF', name, `${count} image(s) · ${gray ? 'Grayscale' : 'Color'} · quality ${Math.round(quality * 100)}% · ${formatBytes(blob.size)}`);
-      toast(share ? 'PDF shared' : 'PDF downloaded');
+      const activeBtn = share ? shareBtn : downloadBtn;
+
+      const blob = await createPdfBlob(snapshot, options, (done, total) => {
+        const pct = Math.round((done / total) * 100);
+        const msg = `Building PDF… ${done} / ${total} (${pct}%)`;
+        $('#pdf-size').textContent = msg;
+        activeBtn.textContent = msg;
+      }, run);
+
+      $('#pdf-size').textContent = `PDF size: ${formatBytes(blob.size)} · ${count} page${count > 1 ? 's' : ''}`;
+      const details = `${count} image(s) · ${options.gray ? 'Grayscale' : 'Color'} · quality ${Math.round(options.quality * 100)}% · ${formatBytes(blob.size)}`;
+
+      if (share) {
+        try {
+          await navigator.share({ files: [new File([blob], name, { type: blob.type })], title: name });
+          addHistory('PDF', name, details);
+          toast('PDF shared');
+        } catch (shareErr) {
+          if (shareErr.name === 'AbortError') throw shareErr;
+          save(blob, name);
+          addHistory('PDF', name, details);
+          toast('Share unavailable after long build — PDF downloaded instead');
+        }
+      } else {
+        save(blob, name);
+        addHistory('PDF', name, details);
+        toast('PDF downloaded');
+      }
     } catch (error) {
-      if (error.name !== 'AbortError') toast(share ? "Couldn't share. Use Download instead." : error.message, true);
+      if (error.name !== 'AbortError') toast(error.message || 'Could not create PDF', true);
     } finally {
-      buttons.forEach((b) => { b.disabled = false; });
+      pdfBuilding = false;
+      downloadBtn.textContent = origDownload;
+      shareBtn.textContent = origShare;
+      downloadBtn.disabled = false;
+      shareBtn.disabled = false;
+      drainThumbQueue();
     }
   }
 
@@ -216,11 +397,14 @@
   async function compress(file, options) {
     const { type, maxSide, quality, targetBytes } = options;
     const source = await decode(file);
+    let cache = {};
     try {
       const background = type === 'image/jpeg' ? '#fff' : '';
-      let cache = {};
       const encode = (q, scale = 1) => {
-        if (cache.scale !== scale) cache = { scale, canvas: draw(source, { maxSide, scale, background }) };
+        if (cache.scale !== scale) {
+          releaseCanvas(cache.canvas);
+          cache = { scale, canvas: draw(source, { maxSide, scale, background }) };
+        }
         return toBlob(cache.canvas, type, q);
       };
       let blob;
@@ -238,6 +422,7 @@
         ? { blob: file, met: true, kept, name: file.name }
         : { blob, met, kept, name: `${base}-compressed.${EXTENSIONS[type]}` };
     } finally {
+      releaseCanvas(cache.canvas);
       source.close?.();
     }
   }
@@ -259,6 +444,7 @@
       if (result) result.url = URL.createObjectURL(result.blob);
       Object.assign(job, { result, error });
       renderJobs();
+      await yieldToUI();
     }
   }
 
@@ -301,7 +487,7 @@
           result.met ? '' : ' · could not reach target',
         );
       }
-      const thumb = el('img', { src: job.url, alt: '' });
+      const thumb = el('img', { src: job.url, alt: '', loading: 'lazy', decoding: 'async' });
       thumb.onerror = () => thumb.removeAttribute('src');
       return el('li', { className: 'item' },
         thumb,
@@ -435,7 +621,10 @@
   $('#pdf-share').onclick = () => exportPdf(true);
   $('#pdf-share').hidden = !navigator.canShare?.({ files: [new File([''], 'a.pdf', { type: 'application/pdf' })] });
   $('#pdf-clear').onclick = () => {
-    pages.forEach((p) => URL.revokeObjectURL(p.url));
+    pdfExportRun++;
+    sizeRun++;
+    thumbQueue.length = 0;
+    pages.forEach((p) => { if (p.thumbUrl) URL.revokeObjectURL(p.thumbUrl); });
     pages = [];
     renderPages();
   };
