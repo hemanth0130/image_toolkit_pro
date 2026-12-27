@@ -63,10 +63,8 @@
     return out;
   }
 
-  // images: [{ jpeg: Uint8Array | Blob (RGB JPEG), width, height }]
-  // Returns chunks that can be passed directly to `new Blob(parts, { type: 'application/pdf' })`
-  // without concatenating the full PDF into one giant array in memory.
-  function buildPdfParts(images, options) {
+  // images: [{ jpeg: Uint8Array (RGB JPEG), width, height }]
+  function buildPdf(images, options) {
     if (!images.length) throw new Error('Add at least one image');
     const encoder = new TextEncoder();
     const chunks = [];
@@ -75,7 +73,7 @@
     const push = (data) => {
       const bytes = typeof data === 'string' ? encoder.encode(data) : data;
       chunks.push(bytes);
-      length += bytes.byteLength ?? bytes.size;
+      length += bytes.length;
     };
     const object = (id, dict, stream) => {
       offsets[id] = length;
@@ -97,10 +95,9 @@
       const page = 3 + i * 3;
       const p = layoutPage(image.width, image.height, options);
       const draw = encoder.encode(`q ${num(p.w)} 0 0 ${num(p.h)} ${num(p.x)} ${num(p.y)} cm /Im0 Do Q`);
-      const imgLen = image.jpeg.byteLength ?? image.jpeg.size;
       object(page, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${num(p.pageW)} ${num(p.pageH)}] /Resources << /XObject << /Im0 ${page + 2} 0 R >> >> /Contents ${page + 1} 0 R >>`);
       object(page + 1, `<< /Length ${draw.length} >>`, draw);
-      object(page + 2, `<< /Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${imgLen} >>`, image.jpeg);
+      object(page + 2, `<< /Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${image.jpeg.length} >>`, image.jpeg);
     });
 
     const count = 3 + images.length * 3;
@@ -108,12 +105,7 @@
     push(`xref\n0 ${count}\n0000000000 65535 f \n`);
     for (let id = 1; id < count; id++) push(`${String(offsets[id]).padStart(10, '0')} 00000 n \n`);
     push(`trailer\n<< /Size ${count} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
-    return chunks;
-  }
-
-  // Keeps Uint8Array output for Node tests and callers needing raw bytes.
-  function buildPdf(images, options) {
-    return concat(buildPdfParts(images, options));
+    return concat(chunks);
   }
 
   const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
@@ -181,4 +173,10 @@
         }
         return { blob, met: true };
       }
-      scale *= Math
+      scale *= Math.min(0.9, Math.max(0.5, Math.sqrt(maxBytes / smallest.size)));
+    }
+    return { blob: smallest, met: false };
+  }
+
+  return { formatBytes, safeName, uniqueName, fitDimensions, layoutPage, buildPdf, crc32, buildZip, fitToSize };
+});
