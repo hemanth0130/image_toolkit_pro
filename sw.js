@@ -1,5 +1,5 @@
 // Offline support. Network first, so updates show up at once; cache is the fallback.
-const CACHE = 'imagetoolkit-v1';
+const CACHE = 'imagetoolkit-v2';
 const ASSETS = [
   './', 'index.html', 'styles/main.css', 'scripts/theme.js', 'scripts/core.js', 'scripts/main.js',
   'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png',
